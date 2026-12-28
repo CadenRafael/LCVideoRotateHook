@@ -97,14 +97,16 @@ static void VRHHookVCClass(Class cls) {
     }
 }
 
+static void VRHHookControllerTree(UIViewController *vc, int depth) {
+    if (!vc || depth > 12) return;
+    VRHHookVCClass(vc.class);
+    for (UIViewController *child in vc.childViewControllers)
+        VRHHookControllerTree(child, depth + 1);
+    VRHHookControllerTree(vc.presentedViewController, depth + 1);
+}
+
 static void VRHHookControllerChain(UIViewController *vc) {
-    for (UIViewController *c = vc; c; c = c.presentedViewController) {
-        VRHHookVCClass(c.class);
-        for (UIViewController *child in c.childViewControllers)
-            VRHHookVCClass(child.class);
-        if (c.navigationController) VRHHookVCClass(c.navigationController.class);
-        if (c.tabBarController) VRHHookVCClass(c.tabBarController.class);
-    }
+    VRHHookControllerTree(vc, 0);
 }
 
 // 把请求真正落到窗口场景上。guard 防自调用递归进 swizzle。
@@ -137,7 +139,10 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
                     [[UIWindowSceneGeometryPreferencesIOS alloc]
                         initWithInterfaceOrientations:mask];
                 [ws requestGeometryUpdateWithPreferences:prefs
-                                            errorHandler:nil];
+                    errorHandler:^(NSError *error) {
+                        VRHShowDiag([NSString stringWithFormat:
+                            @"转屏被系统拒绝：%@", error.localizedDescription]);
+                    }];
             }
         }
         VRHApplying = NO;
@@ -335,6 +340,17 @@ static BOOL VRHLooksLikePlayerClass(Class cls) {
            [n containsString:@"AVFullScreen"];
 }
 
+@interface UIViewController (VRHChild)
+- (UIViewController *)vrh_childForSupportedInterfaceOrientations;
+@end
+
+@implementation UIViewController (VRHChild)
+- (UIViewController *)vrh_childForSupportedInterfaceOrientations {
+    if (VRHRequestedMask != 0) return nil;
+    return [self vrh_childForSupportedInterfaceOrientations];
+}
+@end
+
 @interface UIViewController (VRHDiag)
 - (void)vrh_viewDidAppear:(BOOL)animated;
 @end
@@ -382,6 +398,9 @@ static void VRHInstall(void) {
         VRHSwizzle(UIViewController.class,
                    @selector(viewDidAppear:),
                    @selector(vrh_viewDidAppear:));
+        VRHSwizzle(UIViewController.class,
+                   @selector(childForSupportedInterfaceOrientations),
+                   @selector(vrh_childForSupportedInterfaceOrientations));
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
             (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             VRHShowDiag(@"旋转钩子已加载进这个 App");
