@@ -27,6 +27,7 @@
 #import <objc/runtime.h>
 
 static UIInterfaceOrientationMask VRHRequestedMask = 0; // 0=无请求
+static void VRHShowDiag(NSString *msg);
 static BOOL VRHApplying = NO;
 
 static void VRHSwizzle(Class cls, SEL orig, SEL repl) {
@@ -207,6 +208,7 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
     if (VRHIsLandscapeOnly(mask) ||
         UIInterfaceOrientationIsLandscape(preferred) ||
         looksLikePlayer || fullScreenStyle) {
+        VRHShowDiag(@"检测到全屏呈现，正在转横屏");
         VRHApplyMask(UIInterfaceOrientationMaskLandscape);
     }
     [self vrh_presentViewController:vc animated:animated
@@ -297,6 +299,58 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
 }
 @end
 
+// 诊断：确认钩子到底有没有被加载进这个 App。加载成功弹一次提示，
+// 点全屏触发转屏时再弹一次。没弹=没加载（启用方式不对），
+// 只弹第一次=触发没命中，两次都弹但不转=系统拒绝几何请求。
+static void VRHShowDiag(NSString *msg) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *top = nil;
+        for (UIScene *scene in
+             UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.rootViewController) { top = w.rootViewController; break; }
+            }
+            if (top) break;
+        }
+        while (top.presentedViewController)
+            top = top.presentedViewController;
+        if (!top) return;
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"LCVideoRotateHook"
+                             message:msg
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好"
+            style:UIAlertActionStyleDefault handler:nil]];
+        [top presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+static BOOL VRHLooksLikePlayerClass(Class cls) {
+    NSString *n = NSStringFromClass(cls);
+    return [n containsString:@"Player"] ||
+           [n containsString:@"Fullscreen"] ||
+           [n containsString:@"FullScreen"] ||
+           [n containsString:@"Video"] ||
+           [n containsString:@"AVFullScreen"];
+}
+
+@interface UIViewController (VRHDiag)
+- (void)vrh_viewDidAppear:(BOOL)animated;
+@end
+
+@implementation UIViewController (VRHDiag)
+- (void)vrh_viewDidAppear:(BOOL)animated {
+    [self vrh_viewDidAppear:animated];
+    // 就地全屏（不 present 新控制器）时，播放器控制器出现即转横屏。
+    if (VRHLooksLikePlayerClass(self.class) &&
+        !VRHIsLandscapeOnly(VRHRequestedMask)) {
+        VRHShowDiag(@"检测到播放器出现，正在转横屏");
+        VRHApplyMask(UIInterfaceOrientationMaskLandscape);
+    }
+}
+@end
+
 __attribute__((constructor))
 static void VRHInstall(void) {
     @autoreleasepool {
@@ -325,5 +379,12 @@ static void VRHInstall(void) {
         VRHSwizzle(UIApplication.class,
                    @selector(supportedInterfaceOrientationsForWindow:),
                    @selector(vrh_supportedInterfaceOrientationsForWindow:));
+        VRHSwizzle(UIViewController.class,
+                   @selector(viewDidAppear:),
+                   @selector(vrh_viewDidAppear:));
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            VRHShowDiag(@"旋转钩子已加载进这个 App");
+        });
     }
 }
