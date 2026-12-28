@@ -340,6 +340,24 @@ static BOOL VRHLooksLikePlayerClass(Class cls) {
            [n containsString:@"AVFullScreen"];
 }
 
+// LC 自己的方向锁定钩的是私有 __supportedInterfaceOrientations，
+// 系统最终问的也是它，只钩公开方法会被它盖住。一起钩上。
+@interface UIViewController (VRHPrivate)
+- (UIInterfaceOrientationMask)vrh___supportedInterfaceOrientations;
+- (BOOL)vrh_shouldAutorotateToInterfaceOrientation:(NSInteger)orientation;
+@end
+
+@implementation UIViewController (VRHPrivate)
+- (UIInterfaceOrientationMask)vrh___supportedInterfaceOrientations {
+    if (VRHRequestedMask != 0) return VRHRequestedMask;
+    return [self vrh___supportedInterfaceOrientations];
+}
+- (BOOL)vrh_shouldAutorotateToInterfaceOrientation:(NSInteger)orientation {
+    if (VRHRequestedMask != 0) return YES;
+    return [self vrh_shouldAutorotateToInterfaceOrientation:orientation];
+}
+@end
+
 @interface UIViewController (VRHChild)
 - (UIViewController *)vrh_childForSupportedInterfaceOrientations;
 @end
@@ -401,6 +419,12 @@ static void VRHInstall(void) {
         VRHSwizzle(UIViewController.class,
                    @selector(childForSupportedInterfaceOrientations),
                    @selector(vrh_childForSupportedInterfaceOrientations));
+        VRHSwizzle(UIViewController.class,
+                   NSSelectorFromString(@"__supportedInterfaceOrientations"),
+                   @selector(vrh___supportedInterfaceOrientations));
+        VRHSwizzle(UIViewController.class,
+                   @selector(shouldAutorotateToInterfaceOrientation:),
+                   @selector(vrh_shouldAutorotateToInterfaceOrientation:));
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
             (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             VRHShowDiag(@"旋转钩子已加载进这个 App");
