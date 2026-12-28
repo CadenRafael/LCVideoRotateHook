@@ -28,6 +28,7 @@
 
 static UIInterfaceOrientationMask VRHRequestedMask = 0; // 0=无请求
 static void VRHShowDiag(NSString *msg);
+static void VRHManualRotate(BOOL landscape);
 static BOOL VRHApplying = NO;
 
 static void VRHSwizzle(Class cls, SEL orig, SEL repl) {
@@ -111,6 +112,7 @@ static void VRHHookControllerChain(UIViewController *vc) {
 
 // 把请求真正落到窗口场景上。guard 防自调用递归进 swizzle。
 static void VRHApplyMask(UIInterfaceOrientationMask mask) {
+    if (VRHIsPortraitOnly(mask)) VRHManualRotate(NO);
     if (mask == VRHRequestedMask && mask != 0) {
         // 同方向重复请求也要再推一次：LC 可能吞了第一次。
     }
@@ -140,8 +142,9 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
                         initWithInterfaceOrientations:mask];
                 [ws requestGeometryUpdateWithPreferences:prefs
                     errorHandler:^(NSError *error) {
-                        VRHShowDiag([NSString stringWithFormat:
-                            @"转屏被系统拒绝：%@", error.localizedDescription]);
+                        // 系统不许编程转屏就手动旋转根视图兜底。
+                        if (VRHIsLandscapeOnly(mask))
+                            VRHManualRotate(YES);
                     }];
             }
         }
@@ -303,6 +306,42 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
     return [self vrh_supportedInterfaceOrientationsForWindow:window];
 }
 @end
+
+// 系统拒绝编程转屏时（LC 游客场景的窗口模式不允许），手动把根视图
+// 旋转 90 度并交换宽高，画面和触摸坐标都随 transform 走，效果等同横屏。
+static BOOL VRHManualActive = NO;
+static void VRHManualRotate(BOOL landscape) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *window = nil;
+        for (UIScene *scene in
+             UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows)
+                if (w.isKeyWindow) window = w;
+            if (!window)
+                window = ((UIWindowScene *)scene).windows.firstObject;
+        }
+        UIView *view = window.rootViewController.view;
+        if (!view) return;
+        if (landscape && !VRHManualActive) {
+            VRHManualActive = YES;
+            CGRect screen = window.bounds;
+            view.bounds = CGRectMake(0, 0, screen.size.height,
+                                     screen.size.width);
+            view.center = CGPointMake(screen.size.width / 2,
+                                      screen.size.height / 2);
+            view.transform = CGAffineTransformMakeRotation(M_PI_2);
+        } else if (!landscape && VRHManualActive) {
+            VRHManualActive = NO;
+            view.transform = CGAffineTransformIdentity;
+            view.bounds = window.bounds;
+            view.center = CGPointMake(window.bounds.size.width / 2,
+                                      window.bounds.size.height / 2);
+        }
+        [view setNeedsLayout];
+        [view layoutIfNeeded];
+    });
+}
 
 // 诊断：确认钩子到底有没有被加载进这个 App。加载成功弹一次提示，
 // 点全屏触发转屏时再弹一次。没弹=没加载（启用方式不对），
