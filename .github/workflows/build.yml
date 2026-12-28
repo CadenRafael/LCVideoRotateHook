@@ -1,0 +1,47 @@
+name: Build LCVideoRotateHook
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Sources/**"
+      - "scripts/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "同时创建 Release 发行版"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dylib
+        run: bash scripts/build.sh
+      - name: Checksums
+        run: |
+          cd dist
+          shasum -a 256 LCVideoRotateHook.dylib > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LCVideoRotateHook
+          path: |
+            dist/LCVideoRotateHook.dylib
+            dist/SHA256SUMS.txt
+      - name: Create release
+        if: github.event_name == 'workflow_dispatch' && inputs.create_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" \
+            dist/LCVideoRotateHook.dylib dist/SHA256SUMS.txt \
+            --title "LCVideoRotateHook $TAG" \
+            --notes "独立旋转钩子插件：LiveContainer 里视频 App 点全屏自动横屏，退出转回竖屏。导入 LC 后重签，建议只给视频 App 单独启用，不要全局装。要求 LiveContainer 3.8.0+、iOS 16.0+、arm64。"
