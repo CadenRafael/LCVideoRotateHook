@@ -27,7 +27,7 @@
 #import <objc/runtime.h>
 
 static UIInterfaceOrientationMask VRHRequestedMask = 0; // 0=无请求
-static void VRHShowDiag(NSString *msg);
+static void
 static void VRHManualRotate(BOOL landscape);
 static BOOL VRHApplying = NO;
 
@@ -152,27 +152,6 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
         // 呈现/转场动画期间的几何请求常被系统吞掉，延迟再推两次。
         if (VRHRequestedMask == mask) {
             for (NSNumber *delay in @[@0.35, @0.9]) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                    dispatch_get_main_queue(), ^{
-                    if (VRHRequestedMask != mask) return;
-                    VRHApplying = YES;
-                    for (UIScene *scene in
-                         UIApplication.sharedApplication.connectedScenes) {
-                        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-                        UIWindowScene *ws = (UIWindowScene *)scene;
-                        for (UIWindow *w in ws.windows)
-                            VRHHookControllerChain(w.rootViewController);
-                        if (@available(iOS 16.0, *)) {
-                            UIWindowSceneGeometryPreferencesIOS *prefs =
-                                [[UIWindowSceneGeometryPreferencesIOS alloc]
-                                    initWithInterfaceOrientations:mask];
-                            [ws requestGeometryUpdateWithPreferences:prefs
-                                                        errorHandler:nil];
-                        }
-                    }
-                    VRHApplying = NO;
-                });
             }
         }
 #pragma clang diagnostic push
@@ -216,7 +195,6 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
     if (VRHIsLandscapeOnly(mask) ||
         UIInterfaceOrientationIsLandscape(preferred) ||
         looksLikePlayer || fullScreenStyle) {
-        VRHShowDiag(@"检测到全屏呈现，正在转横屏");
         VRHApplyMask(UIInterfaceOrientationMaskLandscape);
     }
     [self vrh_presentViewController:vc animated:animated
@@ -343,32 +321,6 @@ static void VRHManualRotate(BOOL landscape) {
     });
 }
 
-// 诊断：确认钩子到底有没有被加载进这个 App。加载成功弹一次提示，
-// 点全屏触发转屏时再弹一次。没弹=没加载（启用方式不对），
-// 只弹第一次=触发没命中，两次都弹但不转=系统拒绝几何请求。
-static void VRHShowDiag(NSString *msg) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *top = nil;
-        for (UIScene *scene in
-             UIApplication.sharedApplication.connectedScenes) {
-            if (![scene isKindOfClass:UIWindowScene.class]) continue;
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.rootViewController) { top = w.rootViewController; break; }
-            }
-            if (top) break;
-        }
-        while (top.presentedViewController)
-            top = top.presentedViewController;
-        if (!top) return;
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:@"LCVideoRotateHook"
-                             message:msg
-                      preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好"
-            style:UIAlertActionStyleDefault handler:nil]];
-        [top presentViewController:alert animated:YES completion:nil];
-    });
-}
 
 static BOOL VRHLooksLikePlayerClass(Class cls) {
     NSString *n = NSStringFromClass(cls);
@@ -418,7 +370,6 @@ static BOOL VRHLooksLikePlayerClass(Class cls) {
     // 就地全屏（不 present 新控制器）时，播放器控制器出现即转横屏。
     if (VRHLooksLikePlayerClass(self.class) &&
         !VRHIsLandscapeOnly(VRHRequestedMask)) {
-        VRHShowDiag(@"检测到播放器出现，正在转横屏");
         VRHApplyMask(UIInterfaceOrientationMaskLandscape);
     }
 }
@@ -464,9 +415,5 @@ static void VRHInstall(void) {
         VRHSwizzle(UIViewController.class,
                    @selector(shouldAutorotateToInterfaceOrientation:),
                    @selector(vrh_shouldAutorotateToInterfaceOrientation:));
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            VRHShowDiag(@"旋转钩子已加载进这个 App");
-        });
     }
 }
