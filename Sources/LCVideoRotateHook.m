@@ -27,7 +27,6 @@
 #import <objc/runtime.h>
 
 static UIInterfaceOrientationMask VRHRequestedMask = 0; // 0=无请求
-static void
 static void VRHManualRotate(BOOL landscape);
 static BOOL VRHApplying = NO;
 
