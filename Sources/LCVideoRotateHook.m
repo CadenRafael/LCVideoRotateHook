@@ -7,11 +7,16 @@
 // 把当前窗口场景真正转成横屏，收到竖屏请求/退出全屏再转回。
 // 平时不改 App 的方向声明，不强制横屏。
 //
-// 监听入口（视频 App 常用四条路全覆盖）：
+// 监听入口（视频 App 常用路全覆盖）：
 //  1. UIWindowScene requestGeometryUpdateWithPreferences:（iOS 16+ 正规路）
-//  2. presentViewController: 呈现只支持横屏的全屏播放控制器
+//  2. presentViewController: 呈现全屏控制器（播放器类名/全屏样式/只支持
+//     横屏任一命中即转横屏——很多播放器声明 All 方向，只看声明会漏）
 //  3. UIDevice setValue:forKey:@"orientation"（老式强转 hack）
 //  4. dismissViewControllerAnimated: 退出全屏时恢复竖屏
+// 关键修复：root/top 控制器子类常重写 supportedInterfaceOrientations
+// 返回竖屏，只 swizzle UIViewController 基类盖不住子类，系统就拒绝
+// 横屏几何请求。apply 时动态给当前控制器链每个类都打上钩子，并钩住
+// UIApplication 的 supportedInterfaceOrientationsForWindow: 兜底。
 // 生效期间 supportedInterfaceOrientations 返回横屏、shouldAutorotate
 // 返回 YES，让系统允许这次旋转；请求结束即恢复 App 原声明。
 //
@@ -48,6 +53,59 @@ static BOOL VRHIsPortraitOnly(UIInterfaceOrientationMask mask) {
            (mask & UIInterfaceOrientationMaskLandscape) == 0;
 }
 
+static NSMutableSet<Class> *VRHHookedClasses(void) {
+    static NSMutableSet<Class> *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+
+// 给某个控制器类（及其链上每个类）动态打方向钩子，盖住子类重写。
+// 用 block IMP 包住原实现，不做 method_exchange，避免动到父类方法表。
+static void VRHHookVCClass(Class cls) {
+    if (!cls || cls == UIViewController.class) return;
+    if (![cls isSubclassOfClass:UIViewController.class]) return;
+    NSMutableSet<Class> *set = VRHHookedClasses();
+    @synchronized (set) {
+        if ([set containsObject:cls]) return;
+        [set addObject:cls];
+    }
+    SEL maskSel = @selector(supportedInterfaceOrientations);
+    Method maskMethod = class_getInstanceMethod(cls, maskSel);
+    if (maskMethod) {
+        IMP orig = method_getImplementation(maskMethod);
+        IMP repl = imp_implementationWithBlock(
+            ^UIInterfaceOrientationMask(id self) {
+                if (VRHRequestedMask != 0) return VRHRequestedMask;
+                return ((UIInterfaceOrientationMask (*)(id, SEL))orig)(
+                    self, maskSel);
+            });
+        class_replaceMethod(cls, maskSel, repl,
+                            method_getTypeEncoding(maskMethod));
+    }
+    SEL rotSel = @selector(shouldAutorotate);
+    Method rotMethod = class_getInstanceMethod(cls, rotSel);
+    if (rotMethod) {
+        IMP orig = method_getImplementation(rotMethod);
+        IMP repl = imp_implementationWithBlock(^BOOL(id self) {
+            if (VRHRequestedMask != 0) return YES;
+            return ((BOOL (*)(id, SEL))orig)(self, rotSel);
+        });
+        class_replaceMethod(cls, rotSel, repl,
+                            method_getTypeEncoding(rotMethod));
+    }
+}
+
+static void VRHHookControllerChain(UIViewController *vc) {
+    for (UIViewController *c = vc; c; c = c.presentedViewController) {
+        VRHHookVCClass(c.class);
+        for (UIViewController *child in c.childViewControllers)
+            VRHHookVCClass(child.class);
+        if (c.navigationController) VRHHookVCClass(c.navigationController.class);
+        if (c.tabBarController) VRHHookVCClass(c.tabBarController.class);
+    }
+}
+
 // 把请求真正落到窗口场景上。guard 防自调用递归进 swizzle。
 static void VRHApplyMask(UIInterfaceOrientationMask mask) {
     if (mask == VRHRequestedMask && mask != 0) {
@@ -61,6 +119,7 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
             UIWindowScene *ws = (UIWindowScene *)scene;
             for (UIWindow *w in ws.windows) {
                 UIViewController *root = w.rootViewController;
+                VRHHookControllerChain(root);
                 if ([root respondsToSelector:
                         @selector(setNeedsUpdateOfSupportedInterfaceOrientations)])
                     [root setNeedsUpdateOfSupportedInterfaceOrientations];
@@ -81,6 +140,32 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
             }
         }
         VRHApplying = NO;
+        // 呈现/转场动画期间的几何请求常被系统吞掉，延迟再推两次。
+        if (VRHRequestedMask == mask) {
+            for (NSNumber *delay in @[@0.35, @0.9]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    if (VRHRequestedMask != mask) return;
+                    VRHApplying = YES;
+                    for (UIScene *scene in
+                         UIApplication.sharedApplication.connectedScenes) {
+                        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                        UIWindowScene *ws = (UIWindowScene *)scene;
+                        for (UIWindow *w in ws.windows)
+                            VRHHookControllerChain(w.rootViewController);
+                        if (@available(iOS 16.0, *)) {
+                            UIWindowSceneGeometryPreferencesIOS *prefs =
+                                [[UIWindowSceneGeometryPreferencesIOS alloc]
+                                    initWithInterfaceOrientations:mask];
+                            [ws requestGeometryUpdateWithPreferences:prefs
+                                                        errorHandler:nil];
+                        }
+                    }
+                    VRHApplying = NO;
+                });
+            }
+        }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         [UIViewController attemptRotationToDeviceOrientation];
@@ -102,12 +187,26 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
 - (void)vrh_presentViewController:(UIViewController *)vc
                          animated:(BOOL)animated
                        completion:(void (^)(void))completion {
-    // 全屏播放控制器通常只声明横屏，或 preferred 直接给横屏。
+    // 全屏播放控制器：只声明横屏、preferred 横屏、全屏呈现样式、
+    // 或类名像播放器，任一命中就转横屏。很多播放器声明 All 方向
+    // 靠几何请求转屏，只看声明会漏掉、点了全屏还是竖的。
     UIInterfaceOrientationMask mask = vc.supportedInterfaceOrientations;
     UIInterfaceOrientation preferred =
         vc.preferredInterfaceOrientationForPresentation;
+    NSString *clsName = NSStringFromClass(vc.class);
+    BOOL looksLikePlayer =
+        [clsName containsString:@"Player"] ||
+        [clsName containsString:@"Fullscreen"] ||
+        [clsName containsString:@"FullScreen"] ||
+        [clsName containsString:@"Video"] ||
+        [clsName containsString:@"AVFullScreen"];
+    BOOL fullScreenStyle =
+        vc.modalPresentationStyle == UIModalPresentationFullScreen ||
+        vc.modalPresentationStyle == UIModalPresentationOverFullScreen;
+    VRHHookControllerChain(vc);
     if (VRHIsLandscapeOnly(mask) ||
-        UIInterfaceOrientationIsLandscape(preferred)) {
+        UIInterfaceOrientationIsLandscape(preferred) ||
+        looksLikePlayer || fullScreenStyle) {
         VRHApplyMask(UIInterfaceOrientationMaskLandscape);
     }
     [self vrh_presentViewController:vc animated:animated
@@ -185,6 +284,19 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
 }
 @end
 
+@interface UIApplication (VRH)
+- (UIInterfaceOrientationMask)vrh_supportedInterfaceOrientationsForWindow:
+    (UIWindow *)window;
+@end
+
+@implementation UIApplication (VRH)
+- (UIInterfaceOrientationMask)vrh_supportedInterfaceOrientationsForWindow:
+    (UIWindow *)window {
+    if (VRHRequestedMask != 0) return VRHRequestedMask;
+    return [self vrh_supportedInterfaceOrientationsForWindow:window];
+}
+@end
+
 __attribute__((constructor))
 static void VRHInstall(void) {
     @autoreleasepool {
@@ -210,5 +322,8 @@ static void VRHInstall(void) {
         VRHSwizzle(UIDevice.class,
                    @selector(setValue:forKey:),
                    @selector(vrh_setValue:forKey:));
+        VRHSwizzle(UIApplication.class,
+                   @selector(supportedInterfaceOrientationsForWindow:),
+                   @selector(vrh_supportedInterfaceOrientationsForWindow:));
     }
 }
