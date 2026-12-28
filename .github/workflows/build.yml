@@ -8,11 +8,6 @@ on:
       - "scripts/**"
       - ".github/workflows/build.yml"
   workflow_dispatch:
-    inputs:
-      create_release:
-        description: "同时创建 Release 发行版"
-        type: boolean
-        default: true
 
 permissions:
   contents: write
@@ -29,14 +24,9 @@ jobs:
           cd dist
           shasum -a 256 LCVideoRotateHook.dylib > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LCVideoRotateHook
-          path: |
-            dist/LCVideoRotateHook.dylib
-            dist/SHA256SUMS.txt
-      - name: Create release
-        if: github.event_name == 'workflow_dispatch' && inputs.create_release
+      # 每次编译成功都直接发 Release，附件是裸 .dylib，
+      # 点开就能下载、直接导入 LiveContainer，不用解压 Artifacts 压缩包。
+      - name: Publish release with direct-download dylib
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -44,4 +34,4 @@ jobs:
           gh release create "$TAG" \
             dist/LCVideoRotateHook.dylib dist/SHA256SUMS.txt \
             --title "LCVideoRotateHook $TAG" \
-            --notes "独立旋转钩子插件：LiveContainer 里视频 App 点全屏自动横屏，退出转回竖屏。导入 LC 后重签，建议只给视频 App 单独启用，不要全局装。要求 LiveContainer 3.8.0+、iOS 16.0+、arm64。"
+            --notes "独立旋转钩子插件：LiveContainer 里视频 App 点全屏自动横屏，退出转回竖屏。附件 LCVideoRotateHook.dylib 直接下载，导入 LC 后重签，建议只给视频 App 单独启用，不要全局装。要求 LiveContainer 3.8.0+、iOS 16.0+、arm64。"
