@@ -29,6 +29,7 @@
 
 static UIInterfaceOrientationMask VRHRequestedMask = 0; // 0=无请求
 static void VRHManualRotate(BOOL landscape);
+static BOOL VRHManualActive = NO;
 static BOOL VRHApplying = NO;
 
 static void VRHSwizzle(Class cls, SEL orig, SEL repl) {
@@ -469,7 +470,6 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
 // （含全屏播放新建的窗口，不只根视图——present 出来的控制器和
 // WKWebView 全屏窗都不在根视图里，只转根视图会漏）。
 // 窗口 transform 旋转后触摸坐标随之走，效果等同横屏。
-static BOOL VRHManualActive = NO;
 static void VRHManualRotate(BOOL landscape) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (landscape == VRHManualActive && landscape) {
