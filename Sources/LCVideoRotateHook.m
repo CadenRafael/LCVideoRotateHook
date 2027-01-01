@@ -257,7 +257,6 @@ static void VRHForceSceneOrientation(UIWindowScene *ws) {
                        dispatch_get_main_queue(), ^{
             if (!VRHIsLandscapeOnly(VRHRequestedMask)) return;
             if (self.windowScene) VRHForceSceneOrientation(self.windowScene);
-            VRHManualRotate(YES);
         });
     }
 }
@@ -307,25 +306,30 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
         // 呈现/转场动画期间请求常被吞，延迟补推底层强写；
         // 0.9 秒后场景仍没横过来，才手动旋转全部窗口兜底。
         if (VRHRequestedMask == mask) {
-            for (NSNumber *delay in @[@0.35, @0.9]) {
+            for (NSNumber *delay in @[@0.35, @0.9, @1.6, @2.6]) {
                 dispatch_after(
                     dispatch_time(DISPATCH_TIME_NOW,
                                   (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                     dispatch_get_main_queue(), ^{
                         if (VRHRequestedMask != mask) return;
                         BOOL stillPortrait = NO;
+                        BOOL sceneLandscape = NO;
                         for (UIScene *scene in
                              UIApplication.sharedApplication.connectedScenes) {
                             if (![scene isKindOfClass:UIWindowScene.class])
                                 continue;
                             UIWindowScene *ws = (UIWindowScene *)scene;
                             VRHForceSceneOrientation(ws);
-                            if (VRHIsLandscapeOnly(mask) &&
-                                !UIInterfaceOrientationIsLandscape(
+                            if (UIInterfaceOrientationIsLandscape(
                                     ws.interfaceOrientation))
+                                sceneLandscape = YES;
+                            else if (VRHIsLandscapeOnly(mask))
                                 stillPortrait = YES;
                         }
-                        if (stillPortrait && delay.doubleValue > 0.5)
+                        if (sceneLandscape && VRHManualActive)
+                            VRHManualRotate(NO);
+                        else if (stillPortrait && !sceneLandscape &&
+                                 delay.doubleValue > 1.2)
                             VRHManualRotate(YES);
                     });
             }
@@ -557,9 +561,6 @@ static BOOL VRHLooksLikePlayerClass(Class cls) {
     if (VRHLooksLikePlayerClass(self.class) &&
         !VRHIsLandscapeOnly(VRHRequestedMask)) {
         VRHApplyMask(UIInterfaceOrientationMaskLandscape);
-    } else if (VRHManualActive &&
-               VRHIsLandscapeOnly(VRHRequestedMask)) {
-        VRHManualRotate(YES);
     }
 }
 @end
