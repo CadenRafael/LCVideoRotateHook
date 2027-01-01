@@ -25,6 +25,7 @@
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 static UIInterfaceOrientationMask VRHRequestedMask = 0; // 0=无请求
 static void VRHManualRotate(BOOL landscape);
@@ -109,6 +110,159 @@ static void VRHHookControllerChain(UIViewController *vc) {
     VRHHookControllerTree(vc, 0);
 }
 
+
+// ============ 底层：直接改场景 settings（LC 旋转锁定同款机制）============
+// LC 自己的旋转锁定不是靠几何请求，而是钩 FBSSceneParameters 的
+// initWithXPCDictionary:，把 settings + clientSettings 的
+// interfaceOrientation 改写后系统才真正转。游客窗口模式下
+// requestGeometryUpdate 会被系统拒绝（"当前窗口模式不允许以编程方式
+// 更改界面方向"），所以这里走同一条底层路：
+//  1. 钩住 FBSSceneParameters，每次场景参数下发都盖上目标方向，
+//     防止系统用竖屏参数把横屏盖回去；
+//  2. 请求当下直接改活场景的 settings/clientSettings 并提交更新。
+static UIInterfaceOrientation VRHTargetOrientation(void) {
+    if (VRHIsLandscapeOnly(VRHRequestedMask))
+        return UIInterfaceOrientationLandscapeRight;
+    if (VRHIsPortraitOnly(VRHRequestedMask))
+        return UIInterfaceOrientationPortrait;
+    return UIInterfaceOrientationUnknown;
+}
+
+static void VRHStampSettings(id settings, UIInterfaceOrientation o) {
+    if (!settings || o == UIInterfaceOrientationUnknown) return;
+    if ([settings respondsToSelector:@selector(setInterfaceOrientation:)])
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            settings, @selector(setInterfaceOrientation:), o);
+    if ([settings respondsToSelector:@selector(setDeviceOrientation:)]) {
+        UIDeviceOrientation d = (o == UIInterfaceOrientationLandscapeRight)
+            ? UIDeviceOrientationLandscapeLeft
+            : UIDeviceOrientationPortrait;
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            settings, @selector(setDeviceOrientation:), d);
+    }
+}
+
+// 给一份场景参数（FBSSceneParameters）盖方向章。
+static void VRHStampParameters(id params) {
+    UIInterfaceOrientation o = VRHTargetOrientation();
+    if (!params || o == UIInterfaceOrientationUnknown) return;
+    if ([params respondsToSelector:@selector(settings)] &&
+        [params respondsToSelector:@selector(setSettings:)]) {
+        id settings = [((id (*)(id, SEL))objc_msgSend)(
+            params, @selector(settings)) mutableCopy];
+        if (settings) {
+            VRHStampSettings(settings, o);
+            ((void (*)(id, SEL, id))objc_msgSend)(
+                params, @selector(setSettings:), settings);
+        }
+    }
+    if ([params respondsToSelector:@selector(clientSettings)] &&
+        [params respondsToSelector:@selector(setClientSettings:)]) {
+        id client = [((id (*)(id, SEL))objc_msgSend)(
+            params, @selector(clientSettings)) mutableCopy];
+        if (client) {
+            VRHStampSettings(client, o);
+            ((void (*)(id, SEL, id))objc_msgSend)(
+                params, @selector(setClientSettings:), client);
+        }
+    }
+}
+
+// 直接改活场景：拿到 UIWindowScene 背后的 FBSScene，
+// 改 settings/clientSettings 后提交。私有选择器逐个试，缺哪个跳哪个。
+static void VRHForceSceneOrientation(UIWindowScene *ws) {
+    UIInterfaceOrientation o = VRHTargetOrientation();
+    if (!ws || o == UIInterfaceOrientationUnknown) return;
+    id fbs = nil;
+    for (NSString *name in @[@"_FBSScene", @"_scene", @"scene"]) {
+        SEL sel = NSSelectorFromString(name);
+        if ([ws respondsToSelector:sel]) {
+            fbs = ((id (*)(id, SEL))objc_msgSend)(ws, sel);
+            if (fbs) break;
+        }
+    }
+    if (!fbs) return;
+    if ([fbs respondsToSelector:@selector(settings)]) {
+        id settings = [((id (*)(id, SEL))objc_msgSend)(
+            fbs, @selector(settings)) mutableCopy];
+        if (settings) {
+            VRHStampSettings(settings, o);
+            SEL upd = @selector(updateSettings:withTransitionContext:);
+            SEL updC = @selector(updateSettings:withTransitionContext:completion:);
+            if ([fbs respondsToSelector:upd])
+                ((void (*)(id, SEL, id, id))objc_msgSend)(fbs, upd, settings, nil);
+            else if ([fbs respondsToSelector:updC])
+                ((void (*)(id, SEL, id, id, id))objc_msgSend)(
+                    fbs, updC, settings, nil, nil);
+        }
+    }
+    // clientSettings 是客户端自己上报的那份，改它最不伤系统状态。
+    SEL blockSel = @selector(updateClientSettingsWithBlock:);
+    SEL blockSel2 = NSSelectorFromString(@"_updateClientSettingsWithBlock:");
+    void (^stamp)(id) = ^(id client) { VRHStampSettings(client, o); };
+    if ([fbs respondsToSelector:blockSel])
+        ((void (*)(id, SEL, id))objc_msgSend)(fbs, blockSel, stamp);
+    else if ([fbs respondsToSelector:blockSel2])
+        ((void (*)(id, SEL, id))objc_msgSend)(fbs, blockSel2, stamp);
+    else if ([fbs respondsToSelector:@selector(clientSettings)]) {
+        id client = [((id (*)(id, SEL))objc_msgSend)(
+            fbs, @selector(clientSettings)) mutableCopy];
+        if (client) {
+            VRHStampSettings(client, o);
+            SEL upd = @selector(updateClientSettings:);
+            SEL updT = @selector(updateClientSettings:withTransitionContext:);
+            if ([fbs respondsToSelector:upd])
+                ((void (*)(id, SEL, id))objc_msgSend)(fbs, upd, client);
+            else if ([fbs respondsToSelector:updT])
+                ((void (*)(id, SEL, id, id))objc_msgSend)(fbs, updT, client, nil);
+        }
+    }
+}
+
+// 场景参数下发钩子：系统每次给游客场景发参数都先过这里，
+// 横屏生效期间把方向盖成横屏，竖屏恢复期间盖回竖屏。
+@interface NSObject (VRHSceneParams)
+- (instancetype)vrh_initWithXPCDictionary:(NSDictionary *)dict;
+@end
+@implementation NSObject (VRHSceneParams)
+- (instancetype)vrh_initWithXPCDictionary:(NSDictionary *)dict {
+    id params = [self vrh_initWithXPCDictionary:dict];
+    VRHStampParameters(params);
+    return params;
+}
+@end
+
+// UIWindow 私有旋转开关：LC 锁定时强制 YES/YES，这里同款。
+@interface UIWindow (VRHAutorotate)
+- (void)vrh_setAutorotates:(BOOL)autorotates
+    forceUpdateInterfaceOrientation:(BOOL)force;
+- (void)vrh_makeKeyAndVisible;
+@end
+@implementation UIWindow (VRHAutorotate)
+- (void)vrh_setAutorotates:(BOOL)autorotates
+    forceUpdateInterfaceOrientation:(BOOL)force {
+    if (VRHRequestedMask != 0)
+        [self vrh_setAutorotates:YES forceUpdateInterfaceOrientation:YES];
+    else
+        [self vrh_setAutorotates:autorotates
+            forceUpdateInterfaceOrientation:force];
+}
+- (void)vrh_makeKeyAndVisible {
+    [self vrh_makeKeyAndVisible];
+    // 全屏播放常新建窗口（WKWebView/AVPlayer 全屏窗），
+    // 横屏生效期间新窗口一出现就补一次底层强写+兜底检查。
+    if (VRHIsLandscapeOnly(VRHRequestedMask)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!VRHIsLandscapeOnly(VRHRequestedMask)) return;
+            if (self.windowScene) VRHForceSceneOrientation(self.windowScene);
+            VRHManualRotate(YES);
+        });
+    }
+}
+@end
+
 // 把请求真正落到窗口场景上。guard 防自调用递归进 swizzle。
 static void VRHApplyMask(UIInterfaceOrientationMask mask) {
     if (VRHIsPortraitOnly(mask)) VRHManualRotate(NO);
@@ -135,22 +289,45 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
                         @selector(setNeedsUpdateOfSupportedInterfaceOrientations)])
                     [top setNeedsUpdateOfSupportedInterfaceOrientations];
             }
+            // 底层路先行：直接改场景 settings（LC 旋转锁定同款），
+            // 几何请求只作辅助，游客窗口模式下它常被系统拒绝。
+            VRHForceSceneOrientation(ws);
             if (@available(iOS 16.0, *)) {
                 UIWindowSceneGeometryPreferencesIOS *prefs =
                     [[UIWindowSceneGeometryPreferencesIOS alloc]
                         initWithInterfaceOrientations:mask];
                 [ws requestGeometryUpdateWithPreferences:prefs
                     errorHandler:^(NSError *error) {
-                        // 系统不许编程转屏就手动旋转根视图兜底。
-                        if (VRHIsLandscapeOnly(mask))
-                            VRHManualRotate(YES);
+                        // 几何被拒不等于没转成，底层强写可能已生效；
+                        // 等下面延迟检查确认仍竖屏才手动旋转兜底。
                     }];
             }
         }
         VRHApplying = NO;
-        // 呈现/转场动画期间的几何请求常被系统吞掉，延迟再推两次。
+        // 呈现/转场动画期间请求常被吞，延迟补推底层强写；
+        // 0.9 秒后场景仍没横过来，才手动旋转全部窗口兜底。
         if (VRHRequestedMask == mask) {
             for (NSNumber *delay in @[@0.35, @0.9]) {
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW,
+                                  (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                        if (VRHRequestedMask != mask) return;
+                        BOOL stillPortrait = NO;
+                        for (UIScene *scene in
+                             UIApplication.sharedApplication.connectedScenes) {
+                            if (![scene isKindOfClass:UIWindowScene.class])
+                                continue;
+                            UIWindowScene *ws = (UIWindowScene *)scene;
+                            VRHForceSceneOrientation(ws);
+                            if (VRHIsLandscapeOnly(mask) &&
+                                !UIInterfaceOrientationIsLandscape(
+                                    ws.interfaceOrientation))
+                                stillPortrait = YES;
+                        }
+                        if (stillPortrait && delay.doubleValue > 0.5)
+                            VRHManualRotate(YES);
+                    });
             }
         }
 #pragma clang diagnostic push
@@ -284,39 +461,49 @@ static void VRHApplyMask(UIInterfaceOrientationMask mask) {
 }
 @end
 
-// 系统拒绝编程转屏时（LC 游客场景的窗口模式不允许），手动把根视图
-// 旋转 90 度并交换宽高，画面和触摸坐标都随 transform 走，效果等同横屏。
+// 底层强写和几何请求都转不动时的最后兜底：手动旋转全部窗口
+// （含全屏播放新建的窗口，不只根视图——present 出来的控制器和
+// WKWebView 全屏窗都不在根视图里，只转根视图会漏）。
+// 窗口 transform 旋转后触摸坐标随之走，效果等同横屏。
 static BOOL VRHManualActive = NO;
 static void VRHManualRotate(BOOL landscape) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *window = nil;
+        if (landscape == VRHManualActive && landscape) {
+            // 已手动横屏时新窗口出现也要补转，不能直接返回。
+        } else if (landscape == VRHManualActive) {
+            return;
+        }
+        VRHManualActive = landscape;
         for (UIScene *scene in
              UIApplication.sharedApplication.connectedScenes) {
             if (![scene isKindOfClass:UIWindowScene.class]) continue;
-            for (UIWindow *w in ((UIWindowScene *)scene).windows)
-                if (w.isKeyWindow) window = w;
-            if (!window)
-                window = ((UIWindowScene *)scene).windows.firstObject;
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            // 场景本身已经横了就别再手动转，避免转过头。
+            if (landscape &&
+                UIInterfaceOrientationIsLandscape(ws.interfaceOrientation))
+                continue;
+            for (UIWindow *window in ws.windows) {
+                if (window.hidden) continue;
+                CGRect screen = ws.coordinateSpace.bounds;
+                if (landscape) {
+                    if (!CGAffineTransformIsIdentity(window.transform))
+                        continue;
+                    window.bounds = CGRectMake(0, 0, screen.size.height,
+                                               screen.size.width);
+                    window.center = CGPointMake(screen.size.width / 2,
+                                                screen.size.height / 2);
+                    window.transform =
+                        CGAffineTransformMakeRotation(M_PI_2);
+                } else {
+                    window.transform = CGAffineTransformIdentity;
+                    window.bounds = screen;
+                    window.center = CGPointMake(screen.size.width / 2,
+                                                screen.size.height / 2);
+                }
+                [window setNeedsLayout];
+                [window layoutIfNeeded];
+            }
         }
-        UIView *view = window.rootViewController.view;
-        if (!view) return;
-        if (landscape && !VRHManualActive) {
-            VRHManualActive = YES;
-            CGRect screen = window.bounds;
-            view.bounds = CGRectMake(0, 0, screen.size.height,
-                                     screen.size.width);
-            view.center = CGPointMake(screen.size.width / 2,
-                                      screen.size.height / 2);
-            view.transform = CGAffineTransformMakeRotation(M_PI_2);
-        } else if (!landscape && VRHManualActive) {
-            VRHManualActive = NO;
-            view.transform = CGAffineTransformIdentity;
-            view.bounds = window.bounds;
-            view.center = CGPointMake(window.bounds.size.width / 2,
-                                      window.bounds.size.height / 2);
-        }
-        [view setNeedsLayout];
-        [view layoutIfNeeded];
     });
 }
 
@@ -370,6 +557,9 @@ static BOOL VRHLooksLikePlayerClass(Class cls) {
     if (VRHLooksLikePlayerClass(self.class) &&
         !VRHIsLandscapeOnly(VRHRequestedMask)) {
         VRHApplyMask(UIInterfaceOrientationMaskLandscape);
+    } else if (VRHManualActive &&
+               VRHIsLandscapeOnly(VRHRequestedMask)) {
+        VRHManualRotate(YES);
     }
 }
 @end
@@ -414,5 +604,19 @@ static void VRHInstall(void) {
         VRHSwizzle(UIViewController.class,
                    @selector(shouldAutorotateToInterfaceOrientation:),
                    @selector(vrh_shouldAutorotateToInterfaceOrientation:));
+        // 底层：场景参数盖章（LC 旋转锁定同款入口）。
+        Class paramsCls = NSClassFromString(@"FBSSceneParameters");
+        if (paramsCls)
+            VRHSwizzle(paramsCls,
+                       @selector(initWithXPCDictionary:),
+                       @selector(vrh_initWithXPCDictionary:));
+        VRHSwizzle(UIWindow.class,
+                   NSSelectorFromString(
+                       @"setAutorotates:forceUpdateInterfaceOrientation:"),
+                   @selector(vrh_setAutorotates:
+                                 forceUpdateInterfaceOrientation:));
+        VRHSwizzle(UIWindow.class,
+                   @selector(makeKeyAndVisible),
+                   @selector(vrh_makeKeyAndVisible));
     }
 }
