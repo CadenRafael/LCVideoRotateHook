@@ -1,7 +1,6 @@
 # LCVideoRotateHook
 
 独立插件（单个 dylib），不依赖 LC-SanHeYi 三合一，可单独导入 LiveContainer 使用。
-已实机验证：视频 App 点全屏可自动横屏播放。
 
 ## 解决什么问题
 
@@ -21,8 +20,12 @@ LiveContainer 里游客 App 点视频全屏时发出横屏请求，LC 的窗口�
 3. `UIDevice setValue:forKey:@"orientation"`（老式强转 hack）
 4. `dismissViewControllerAnimated:` 退出全屏时恢复竖屏
 
+底层做法与 LiveContainer 自己的旋转锁定同源：游客窗口模式下几何请求
+会被系统拒绝，所以钩子直接改场景的 settings/clientSettings 方向
+（钩 `FBSSceneParameters` 每次参数下发盖章 + 活场景强写），
+几何请求只作辅助；仍转不动时手动旋转全部窗口兜底。
 生效期间 `supportedInterfaceOrientations` 返回横屏、`shouldAutorotate`
-返回 YES，让系统允许这次旋转；请求结束即恢复 App 原声明。
+返回 YES；请求结束即恢复。无任何弹窗。
 
 源码：`Sources/LCVideoRotateHook.m`（单文件，无第三方依赖）。
 
@@ -40,6 +43,6 @@ LiveContainer 里游客 App 点视频全屏时发出横屏请求，LC 的窗口�
 
 ## 编译
 
-- GitHub Actions：push 到 main 自动编译，产物在 Artifacts；
-  手动 Run workflow（勾选创建 Release）会生成发行版，附件只有这一个 dylib。
+- GitHub Actions：push 到 main 自动编译并自动发 Release，
+  附件是裸 `LCVideoRotateHook.dylib`，直接下载导入，不用解压。
 - 本地 Mac：`bash scripts/build.sh`，产物 `dist/LCVideoRotateHook.dylib`。
